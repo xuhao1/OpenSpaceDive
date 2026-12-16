@@ -12,7 +12,7 @@ class Pcm16VadProcessor extends AudioWorkletProcessor {
     this.ratio = sampleRate / this.targetRate;
     this.phase = 0;
     this.pending = [];
-    this.threshold = 0.035;
+    this.threshold = 0.015;
     this.hangoverFrames = 9; // ~180 ms
     this.hangover = 0;
     this.speechActive = false;

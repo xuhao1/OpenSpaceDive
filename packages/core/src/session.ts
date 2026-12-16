@@ -736,6 +736,7 @@ export class SessionActor {
     let note = initialNote;
     let consecutiveStale = 0;
     let consecutiveParseErrors = 0;
+    let consecutiveEmptyResponses = 0;
     let consecutiveTransientErrors = 0;
     let staticTicks = 0;
     let lastTickSig = "";
@@ -986,6 +987,7 @@ export class SessionActor {
 
         if (sawAction) {
           consecutiveParseErrors = 0;
+          consecutiveEmptyResponses = 0;
           staticTicks = 0;
           this.consecutiveWatchExpiries = 0;
           const sig = tickActionSigs.join(" ; ");
@@ -998,8 +1000,10 @@ export class SessionActor {
           this.emitStatus("active", this.formatLiveLabel("执行中"));
         } else if (sawSkippedDuplicate) {
           consecutiveParseErrors = 0;
+          consecutiveEmptyResponses = 0;
         } else if (sawKeep) {
           consecutiveParseErrors = 0;
+          consecutiveEmptyResponses = 0;
           repeatStreak = 0;
           lastTickSig = "";
           this.emitStatus("active", this.formatLiveLabel("执行中"));
@@ -1012,21 +1016,34 @@ export class SessionActor {
           staticTicks = 0;
         } else if (sawWait) {
           consecutiveParseErrors = 0;
+          consecutiveEmptyResponses = 0;
         } else if (sawParseError !== null && (this.continuous || consecutiveParseErrors < 3)) {
           consecutiveParseErrors += 1;
+          consecutiveEmptyResponses = 0;
           note = `Your last output was not a valid command ("${sawParseError.slice(0, 60)}"). Reply ONLY with 1-3 raw commands such as keep, wait 1500, hold w, click X Y, or done "summary".`;
           this.pauseLaunchUntilMs = Math.max(
             this.pauseLaunchUntilMs,
             tickEnd + Math.min(1500, 250 * consecutiveParseErrors),
           );
-        } else if (this.continuous && !firstToken) {
-          this.pauseLaunchUntilMs = Math.max(this.pauseLaunchUntilMs, tickEnd + 350);
+        } else if (!firstToken && (this.continuous || consecutiveEmptyResponses < 2)) {
+          consecutiveEmptyResponses += 1;
+          note =
+            "Your last response emitted no command (likely exhausted token budget while thinking). Keep thinking very brief and output 1-2 raw commands immediately.";
+          this.pauseLaunchUntilMs = Math.max(
+            this.pauseLaunchUntilMs,
+            tickEnd + (this.continuous ? 350 : 250 * consecutiveEmptyResponses),
+          );
         } else if (inFlight.size <= 1 && this.interruption.snapshot().phase === "active") {
           loopStopped = true;
           this.interruption.finishTask();
           this.continuous = false;
           await this.releaseHeldNow();
-          this.emitStatus("idle", sawParseError ? "模型输出格式异常，已暂停" : "已结束");
+          const stopLabel = sawParseError
+            ? "模型输出格式异常，已暂停"
+            : !firstToken
+              ? "模型连续空输出，已暂停"
+              : "已结束";
+          this.emitStatus("idle", stopLabel);
         }
         tracker.mark("next_frame", this.nowMs());
       }, undefined);

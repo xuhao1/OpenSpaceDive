@@ -109,7 +109,15 @@ export class OpenAICompatibleVisionProvider implements VisionModelProvider {
           ? "medium"
           : this.reasoningEffort);
     const defaultMaxTokens =
-      effort === "none" ? 96 : effort === "minimal" || effort === "low" ? 512 : effort ? 1024 : 256;
+      effort === "none"
+        ? 128
+        : effort === "minimal"
+          ? 1024
+          : effort === "low"
+            ? 2048
+            : effort
+              ? 4096
+              : 256;
 
     const body: Record<string, unknown> = {
       model: this.model,

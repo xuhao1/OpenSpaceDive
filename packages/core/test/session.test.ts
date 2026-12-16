@@ -433,7 +433,7 @@ test("OpenAICompatibleVisionProvider defaults deepseek to low reasoning effort a
   }
   assert.equal(out.trim(), "keep");
   assert.equal(bodies[0]?.reasoning_effort, "low");
-  assert.equal(bodies[0]?.max_tokens, 512);
+  assert.equal(bodies[0]?.max_tokens, 2048);
   const msgs = bodies[0]?.messages as Array<{ content: unknown[] }>;
   assert.equal(msgs[1]?.content.length, 3);
 
@@ -836,4 +836,53 @@ test("SessionActor requests highDetail frames for single-shot goals and standard
   await session.submitGoal("读小字");
   await session.startAutopilot("跑图");
   assert.deepEqual(hints, [true, false]);
+});
+
+test("SessionActor retries empty single-shot responses before stopping with clear label", async () => {
+  const driver = new RecordingDriver();
+  let turn = 0;
+  let seq = 0;
+  const retryModel: VisionModelProvider = {
+    name: "fake-empty-then-ok",
+    async *streamTurn() {
+      turn++;
+      if (turn === 1) return;
+      yield 'done "recovered"\n';
+    },
+  };
+  const s1 = new SessionActor(
+    driver,
+    retryModel,
+    async () => {
+      seq += 2;
+      return { seq, width: 768, height: 496, jpegBase64: "F", tsMs: Date.now() };
+    },
+    {},
+    { holdRenewIntervalMs: 0, sleepMs: async () => {} },
+  );
+  await s1.submitGoal("点击开始");
+  assert.equal(turn, 2);
+
+  const statuses: Array<{ phase: string; label: string }> = [];
+  let emptyTurns = 0;
+  const alwaysEmpty: VisionModelProvider = {
+    name: "fake-always-empty",
+    async *streamTurn() {
+      emptyTurns++;
+    },
+  };
+  const s2 = new SessionActor(
+    driver,
+    alwaysEmpty,
+    async () => {
+      seq += 2;
+      return { seq, width: 768, height: 496, jpegBase64: "F", tsMs: Date.now() };
+    },
+    { onStatus: (s) => statuses.push({ phase: s.phase, label: s.label }) },
+    { holdRenewIntervalMs: 0, sleepMs: async () => {} },
+  );
+  await s2.submitGoal("进入卫戍协议");
+  assert.equal(emptyTurns, 3);
+  const last = statuses[statuses.length - 1];
+  assert.deepEqual(last, { phase: "idle", label: "模型连续空输出，已暂停" });
 });

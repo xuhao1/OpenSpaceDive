@@ -386,6 +386,7 @@ async function bootRuntime(): Promise<void> {
     qwen = new QwenRealtimeClient(
       {
         apiKey: cfg.dashscopeApiKey,
+        baseUrl: cfg.dashscopeWsUrl,
         model: cfg.qwenRealtimeModel,
         voice: cfg.qwenVoice,
         createWebSocket: (url, headers) =>

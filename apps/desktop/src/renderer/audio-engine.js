@@ -26,6 +26,7 @@ export class VoiceAudioEngine {
     this.ctx = null;
     this.stream = null;
     this.worklet = null;
+    this.silentSink = null;
     this.gain = null;
     this.activeSources = new Set();
     this.nextPlayTime = 0;
@@ -67,7 +68,7 @@ export class VoiceAudioEngine {
       // speaker echo does not falsely soft-pause mouse/keyboard writes (Qwen's echo-aware VAD
       // and partial transcripts still handle softer interruptions).
       const ttsPlaying = this.activeSources.size > 0;
-      const effectiveSpeech = ttsPlaying ? rms >= 0.12 : speechActive;
+      const effectiveSpeech = ttsPlaying ? rms >= 0.06 : speechActive;
       if (effectiveSpeech !== this.lastSpeech) {
         this.lastSpeech = effectiveSpeech;
       }
@@ -76,7 +77,12 @@ export class VoiceAudioEngine {
       this.cb.onPcmBase64?.(arrayBufferToBase64(pcm));
     };
     source.connect(this.worklet);
-    // Do not connect worklet to destination (no mic sidetone).
+    // Connect worklet to a zero-gain sink so Chromium never throttles the audio graph,
+    // while keeping mic sidetone completely silent.
+    this.silentSink = this.ctx.createGain();
+    this.silentSink.gain.value = 0;
+    this.worklet.connect(this.silentSink);
+    this.silentSink.connect(this.ctx.destination);
     this.running = true;
   }
 
@@ -86,6 +92,10 @@ export class VoiceAudioEngine {
     if (this.worklet) {
       this.worklet.disconnect();
       this.worklet = null;
+    }
+    if (this.silentSink) {
+      this.silentSink.disconnect();
+      this.silentSink = null;
     }
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());

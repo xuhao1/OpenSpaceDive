@@ -9,6 +9,7 @@ export interface DesktopConfig {
   deepseekModel: string;
   reasoningEffort: ReasoningEffort | undefined;
   dashscopeApiKey: string;
+  dashscopeWsUrl: string;
   qwenRealtimeModel: string;
   qwenVoice: string;
   realInput: boolean;
@@ -69,6 +70,7 @@ export function loadConfig(repoRoot: string, defaultRealInput = false): DesktopC
     deepseekModel: model,
     reasoningEffort,
     dashscopeApiKey: get("DASHSCOPE_API_KEY"),
+    dashscopeWsUrl: get("DASHSCOPE_WS_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
     qwenRealtimeModel: get("QWEN_REALTIME_MODEL", "qwen3.8-omni-flash-realtime"),
     qwenVoice: get("QWEN_VOICE", "Serena"),
     realInput: get("OSD_REAL_INPUT", defaultRealInput ? "1" : "0") === "1",
