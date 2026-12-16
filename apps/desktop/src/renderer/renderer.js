@@ -194,6 +194,7 @@ goalCancel.addEventListener("click", closeGoalForm);
 goalForm.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const text = goalInput.value.trim();
+  hovered.clear();
   closeGoalForm();
   if (text) {
     await api.submitGoal(text);
@@ -205,11 +206,15 @@ autoBtn.addEventListener("click", () => {
   if (currentPhase === "active" || currentPhase === "thinking" || currentPhase === "watching") {
     void api.stopTask();
   } else {
+    hovered.clear();
+    updatePointerPassThrough();
     void api.startAutopilot();
   }
 });
 
 resumeBtn.addEventListener("click", () => {
+  hovered.clear();
+  updatePointerPassThrough();
   api.resume();
 });
 

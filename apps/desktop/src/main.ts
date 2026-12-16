@@ -24,6 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..", "..");
 
 let hudWindow: BrowserWindow | null = null;
+let hudIgnoringMouse = true;
 let driver: DriverProcess | null = null;
 let session: SessionActor | null = null;
 let qwen: QwenRealtimeClient | null = null;
@@ -131,7 +132,21 @@ function scaleCue(cue: OverlayCue): OverlayCue {
 class ScaledDriverClient implements DriverClient {
   constructor(private readonly inner: DriverClient) {}
 
-  act(epoch: number, action: DriverAction): Promise<DriverResponse> {
+  async act(epoch: number, action: DriverAction): Promise<DriverResponse> {
+    if (
+      action.kind === "click" ||
+      action.kind === "move_to" ||
+      action.kind === "move_by" ||
+      action.kind === "mouse_down" ||
+      action.kind === "mouse_up" ||
+      action.kind === "drag_to" ||
+      action.kind === "drag_by" ||
+      action.kind === "scroll"
+    ) {
+      if (ensureHudClickThrough()) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
     return this.inner.act(epoch, scaleAction(action));
   }
   setEpoch(epoch: number): Promise<DriverResponse> {
@@ -176,6 +191,13 @@ function sendHud(channel: string, payload: unknown): void {
   if (hudWindow && !hudWindow.isDestroyed()) {
     hudWindow.webContents.send(channel, payload);
   }
+}
+
+function ensureHudClickThrough(): boolean {
+  if (!hudWindow || hudWindow.isDestroyed() || hudIgnoringMouse) return false;
+  hudWindow.setIgnoreMouseEvents(true, { forward: true });
+  hudIgnoringMouse = true;
+  return true;
 }
 
 function computeHudTopInset(display: Electron.Display): number {
@@ -248,7 +270,11 @@ function ownProcessIds(): number[] {
 async function bootRuntime(): Promise<void> {
   const cfg = loadConfig(repoRoot, app.isPackaged);
   traceFilePath = initTraceFile();
-  frameReader = new FrameReader({ maxEdge: cfg.maxEdge, jpegQuality: cfg.jpegQuality });
+  frameReader = new FrameReader({
+    maxEdge: cfg.maxEdge,
+    jpegQuality: cfg.jpegQuality,
+    onWarn: (message) => appendTrace({ kind: "capture_warn", message, tsMs: Date.now() }),
+  });
 
   const binaryPath = resolveDriverBinary();
   if (!existsSync(binaryPath)) {
@@ -426,7 +452,7 @@ async function bootRuntime(): Promise<void> {
   if (hello.ok) {
     const res = hello.result as {
       backend?: string;
-      capabilities?: { capture?: boolean; screen_recording_granted?: boolean; accessibility_granted?: boolean };
+      capabilities?: { capture?: boolean; screen_recording_granted?: boolean; accessibility_granted?: boolean; elevated?: boolean };
     };
     if (cfg.realInput && res.capabilities?.capture && res.capabilities?.screen_recording_granted) {
       const cap = await driver.captureStart({
@@ -455,6 +481,7 @@ async function bootRuntime(): Promise<void> {
       realInput: cfg.realInput,
       captureStarted,
       backend: res.backend ?? "unknown",
+      elevated: Boolean(res.capabilities?.elevated),
       model: cfg.deepseekModel,
       reasoningEffort: cfg.reasoningEffort ?? "default",
       maxEdge: cfg.maxEdge,
@@ -577,7 +604,8 @@ app.whenReady().then(() => {
   });
 
   ipcMain.on("osd:set-ignore-mouse", (_ev, ignore: boolean) => {
-    hudWindow?.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
+    hudIgnoringMouse = Boolean(ignore);
+    hudWindow?.setIgnoreMouseEvents(hudIgnoringMouse, { forward: true });
   });
 
   ipcMain.on("osd:set-focusable", (_ev, focusable: boolean) => {
@@ -591,12 +619,14 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("osd:submit-goal", async (_ev, goal: string) => {
+    ensureHudClickThrough();
     const text = String(goal ?? "");
     appendTrace({ kind: "goal", source: "text", text, tsMs: Date.now() });
     void session?.submitGoal(text);
   });
 
   ipcMain.handle("osd:start-autopilot", async (_ev, goal?: string) => {
+    ensureHudClickThrough();
     const text = typeof goal === "string" ? goal.trim() : "";
     appendTrace({ kind: "goal", source: "autopilot_button", text: text || "(default)", tsMs: Date.now() });
     void session?.startAutopilot(text || undefined);
@@ -608,6 +638,7 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle("osd:resume", async () => {
+    ensureHudClickThrough();
     void session?.resumeAfterYield("hud button");
   });
 

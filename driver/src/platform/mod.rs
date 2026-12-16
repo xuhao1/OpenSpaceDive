@@ -45,6 +45,10 @@ pub trait PlatformBackend: Send + Sync {
         Ok(())
     }
 
+    fn check_point_writable(&self, _x: f64, _y: f64) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Triggers the OS's official permission prompt / System Settings registration.
     fn request_permissions(&self, _kind: &str) -> serde_json::Value {
         self.capabilities()
@@ -138,6 +142,14 @@ impl MoveAccumulator {
         }
     }
 
+    /// Synchronizes the tracked cursor baseline after synthetic movement so subsequent
+    /// small physical motion is measured from the new position instead of the pre-jump point.
+    #[allow(dead_code)]
+    pub fn sync_position(&mut self, x: f64, y: f64) {
+        self.last = Some((x, y));
+        self.samples.clear();
+    }
+
     #[allow(dead_code)]
     pub fn last_pos(&self) -> (f64, f64) {
         self.last.unwrap_or((0.0, 0.0))
@@ -191,5 +203,15 @@ mod tests {
         assert!(!acc.push(100.0, 100.0, t0));
         assert!(!acc.push(105.0, 100.0, t0 + Duration::from_millis(20)));
         assert!(acc.push(115.0, 100.0, t0 + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn sync_position_resets_baseline_after_synthetic_jump() {
+        let mut acc = MoveAccumulator::default();
+        let t0 = Instant::now();
+        assert!(!acc.push(100.0, 100.0, t0));
+        acc.sync_position(800.0, 600.0);
+        assert!(!acc.push(802.0, 601.0, t0 + Duration::from_millis(10)));
+        assert!(acc.push(820.0, 601.0, t0 + Duration::from_millis(20)));
     }
 }

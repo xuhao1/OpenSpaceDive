@@ -13,7 +13,9 @@ use std::thread;
 use std::time::Instant;
 
 use serde_json::json;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
@@ -35,12 +37,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_OEM_PERIOD,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetAncestor, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WHEEL_DELTA,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
 
 use crate::keymap::to_windows_scancode;
@@ -58,11 +61,21 @@ struct HookState {
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
 
+#[inline]
+fn is_injected_key(info: &KBDLLHOOKSTRUCT, tag: usize) -> bool {
+    info.dwExtraInfo == tag || (info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+}
+
+#[inline]
+fn is_injected_mouse(info: &MSLLHOOKSTRUCT, tag: usize) -> bool {
+    info.dwExtraInfo == tag || (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
+}
+
 unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && (wparam == WM_KEYDOWN as usize || wparam == WM_SYSKEYDOWN as usize) {
         if let Some(st) = HOOK_STATE.get() {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
-            if info.dwExtraInfo != st.tag {
+            if !is_injected_key(info, st.tag) {
                 let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
                 let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
                 let (x, y) = st.moves.lock().map(|m| m.last_pos()).unwrap_or((0.0, 0.0));
@@ -86,9 +99,15 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code >= 0 {
         if let Some(st) = HOOK_STATE.get() {
             let info = &*(lparam as *const MSLLHOOKSTRUCT);
-            if info.dwExtraInfo != st.tag {
-                let x = info.pt.x as f64;
-                let y = info.pt.y as f64;
+            let x = info.pt.x as f64;
+            let y = info.pt.y as f64;
+            if is_injected_mouse(info, st.tag) {
+                if wparam as u32 == WM_MOUSEMOVE {
+                    if let Ok(mut acc) = st.moves.lock() {
+                        acc.sync_position(x, y);
+                    }
+                }
+            } else {
                 match wparam as u32 {
                     WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
                         (st.cb)(InputHookEvent::UserYield {
@@ -123,16 +142,25 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-unsafe fn token_integrity_rid(proc_handle: HANDLE) -> Option<u32> {
+enum TokenIntegrity {
+    Rid(u32),
+    AccessDenied,
+    Unknown,
+}
+
+unsafe fn query_token_integrity(proc_handle: HANDLE) -> TokenIntegrity {
     let mut token: HANDLE = std::ptr::null_mut();
     if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token) == 0 {
-        return None;
+        if GetLastError() == ERROR_ACCESS_DENIED {
+            return TokenIntegrity::AccessDenied;
+        }
+        return TokenIntegrity::Unknown;
     }
     let mut needed: u32 = 0;
     GetTokenInformation(token, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut needed);
     if needed == 0 {
         CloseHandle(token);
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let mut buf = vec![0u8; needed as usize];
     let ok = GetTokenInformation(
@@ -144,18 +172,18 @@ unsafe fn token_integrity_rid(proc_handle: HANDLE) -> Option<u32> {
     );
     CloseHandle(token);
     if ok == 0 {
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
     let sid = label.Label.Sid;
     if sid.is_null() {
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let count = *GetSidSubAuthorityCount(sid);
     if count == 0 {
-        return None;
+        return TokenIntegrity::Unknown;
     }
-    Some(*GetSidSubAuthority(sid, (count - 1) as u32))
+    TokenIntegrity::Rid(*GetSidSubAuthority(sid, (count - 1) as u32))
 }
 
 fn send_inputs(inputs: &[INPUT]) -> Result<(), BackendError> {
@@ -200,13 +228,59 @@ impl WindowsBackend {
         let own_rid = unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             timeBeginPeriod(1);
-            token_integrity_rid(GetCurrentProcess())
+            match query_token_integrity(GetCurrentProcess()) {
+                TokenIntegrity::Rid(r) => Some(r),
+                _ => None,
+            }
         };
         Self {
             tag,
             own_rid,
             hook_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn check_hwnd_writable(&self, hwnd: HWND) -> Result<(), BackendError> {
+        let Some(own) = self.own_rid else {
+            return Ok(());
+        };
+        if hwnd.is_null() {
+            return Ok(());
+        }
+        unsafe {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let target = if root.is_null() { hwnd } else { root };
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(target, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return Ok(());
+            }
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc.is_null() {
+                return Err(BackendError::new(
+                    "ELEVATION_REQUIRED",
+                    "target window runs at a higher privilege level; run OpenSpaceDive as Administrator",
+                ));
+            }
+            let fg_integrity = query_token_integrity(proc);
+            CloseHandle(proc);
+            match fg_integrity {
+                TokenIntegrity::AccessDenied => {
+                    return Err(BackendError::new(
+                        "ELEVATION_REQUIRED",
+                        "target window runs at a higher privilege level (token access denied); run OpenSpaceDive as Administrator",
+                    ));
+                }
+                TokenIntegrity::Rid(fg) if fg > own => {
+                    return Err(BackendError::new(
+                        "ELEVATION_REQUIRED",
+                        format!("target window integrity ({fg:#x}) exceeds driver ({own:#x}); run OpenSpaceDive as Administrator"),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn mouse_input(&self, dx: i32, dy: i32, mouse_data: u32, flags: u32) -> INPUT {
@@ -260,43 +334,23 @@ impl PlatformBackend for WindowsBackend {
             "capture": false,
             "input_hook": self.hook_active.load(Ordering::Relaxed),
             "integrity_rid": self.own_rid,
+            "elevated": self.own_rid.is_some_and(|r| r >= 0x3000),
             "stub": false
         })
     }
 
     fn check_foreground_writable(&self) -> Result<(), BackendError> {
-        let Some(own) = self.own_rid else {
-            return Ok(());
-        };
+        self.check_hwnd_writable(unsafe { GetForegroundWindow() })
+    }
+
+    fn check_point_writable(&self, x: f64, y: f64) -> Result<(), BackendError> {
         unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null() {
-                return Ok(());
-            }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 || pid == std::process::id() {
-                return Ok(());
-            }
-            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if proc.is_null() {
-                return Err(BackendError::new(
-                    "ELEVATION_REQUIRED",
-                    "foreground window runs at a higher privilege level; elevate openspacedive-driver via UAC",
-                ));
-            }
-            let fg_rid = token_integrity_rid(proc);
-            CloseHandle(proc);
-            if let Some(fg) = fg_rid {
-                if fg > own {
-                    return Err(BackendError::new(
-                        "ELEVATION_REQUIRED",
-                        format!("foreground integrity ({fg:#x}) exceeds driver ({own:#x}); elevate driver via UAC"),
-                    ));
-                }
-            }
+            let hwnd = WindowFromPoint(POINT {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            });
+            self.check_hwnd_writable(hwnd)
         }
-        Ok(())
     }
 
     fn start_input_hook(&self, cb: HookCallback) -> bool {
@@ -341,6 +395,11 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn move_to(&self, x: f64, y: f64) -> Result<(), BackendError> {
+        if let Some(st) = HOOK_STATE.get() {
+            if let Ok(mut acc) = st.moves.lock() {
+                acc.sync_position(x.round(), y.round());
+            }
+        }
         let (vx, vy, vw, vh) = self.virtual_desktop();
         let (nx, ny) = normalize_virtual_desktop(x, y, vx, vy, vw, vh);
         send_inputs(&[self.mouse_input(

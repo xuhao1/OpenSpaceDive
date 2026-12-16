@@ -375,7 +375,10 @@ fn execute_action(shared: &Shared, epoch: u64, action: DriverAction) -> Result<V
     check_gate_and_foreground(shared, epoch)?;
     let now = Instant::now();
     match action {
-        DriverAction::MoveTo { x, y } => shared.backend.move_to(x, y)?,
+        DriverAction::MoveTo { x, y } => {
+            shared.backend.check_point_writable(x, y)?;
+            shared.backend.move_to(x, y)?;
+        }
         DriverAction::MoveBy { dx, dy } => {
             let dist = dx.hypot(dy);
             if shared.is_stub || dist <= 28.0 {
@@ -413,6 +416,7 @@ fn execute_action(shared: &Shared, epoch: u64, action: DriverAction) -> Result<V
         } => {
             let pos = x.zip(y);
             if let Some((px, py)) = pos {
+                shared.backend.check_point_writable(px, py)?;
                 shared.backend.move_to(px, py)?;
             }
             let repeats = count.unwrap_or(1).clamp(1, 5);
@@ -438,6 +442,7 @@ fn execute_action(shared: &Shared, epoch: u64, action: DriverAction) -> Result<V
             steps,
             step_ms,
         } => {
+            shared.backend.check_point_writable(x1, y1)?;
             let btn = button.unwrap_or(MouseButton::Left);
             let steps = steps.unwrap_or(8).clamp(1, 120);
             let step_delay = Duration::from_millis(step_ms.unwrap_or(12).min(500));
@@ -475,14 +480,24 @@ fn execute_action(shared: &Shared, epoch: u64, action: DriverAction) -> Result<V
             thread::sleep(Duration::from_millis(20));
             shared.backend.mouse_up(btn, None, 1)?;
         }
-        DriverAction::Scroll { dx, dy, x, y } => shared.backend.scroll(dx, dy, x.zip(y))?,
+        DriverAction::Scroll { dx, dy, x, y } => {
+            let pos = x.zip(y);
+            if let Some((px, py)) = pos {
+                shared.backend.check_point_writable(px, py)?;
+            }
+            shared.backend.scroll(dx, dy, pos)?;
+        }
         DriverAction::MouseDown {
             button,
             x,
             y,
             ttl_ms,
         } => {
-            shared.backend.mouse_down(button, x.zip(y), 1)?;
+            let pos = x.zip(y);
+            if let Some((px, py)) = pos {
+                shared.backend.check_point_writable(px, py)?;
+            }
+            shared.backend.mouse_down(button, pos, 1)?;
             let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.held.press(HeldItem::Mouse(button), ttl_ms, now);
         }

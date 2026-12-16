@@ -9,7 +9,10 @@ import {
 export interface FrameReaderOptions {
   maxEdge: number;
   jpegQuality: number;
+  onWarn?: (message: string) => void;
 }
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
  * Reads the latest frame from the Rust driver's seqlock shared buffer file via OS page cache
@@ -108,36 +111,55 @@ export class FrameReader {
   }
 
   private async readFromDesktopCapturer(targetMaxEdge: number, targetQuality: number): Promise<EncodedFrame | null> {
-    try {
-      const display = screen.getPrimaryDisplay();
-      const dw = display.bounds.width;
-      const dh = display.bounds.height;
-      const longest = Math.max(dw, dh);
-      const scale = longest > targetMaxEdge ? targetMaxEdge / longest : 1;
-      const width = Math.max(2, Math.round(dw * scale));
-      const height = Math.max(2, Math.round(dh * scale));
-      const sources = await desktopCapturer.getSources({
-        types: ["screen"],
-        thumbnailSize: { width, height },
-      });
-      const src = sources[0];
-      if (!src || src.thumbnail.isEmpty()) return null;
-      const size = src.thumbnail.getSize();
-      const jpeg = src.thumbnail.toJPEG(targetQuality);
-      const thumbW = Math.min(400, size.width);
-      const thumb = src.thumbnail.resize({ width: thumbW, quality: "good" }).toJPEG(48);
-      this.fallbackSeq += 2;
-      return {
-        seq: this.fallbackSeq,
-        width: size.width,
-        height: size.height,
-        jpegBase64: jpeg.toString("base64"),
-        thumbBase64: thumb.toString("base64"),
-        tsMs: Date.now(),
-      };
-    } catch {
-      return null;
+    const retryDelaysMs = [250, 400, 500, 600, 800];
+    let lastReason = "unknown";
+
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+      try {
+        const display = screen.getPrimaryDisplay();
+        const dw = display.bounds.width;
+        const dh = display.bounds.height;
+        const longest = Math.max(dw, dh);
+        const scale = longest > targetMaxEdge ? targetMaxEdge / longest : 1;
+        const width = Math.max(2, Math.round(dw * scale));
+        const height = Math.max(2, Math.round(dh * scale));
+        const sources = await desktopCapturer.getSources({
+          types: ["screen"],
+          thumbnailSize: { width, height },
+        });
+        const displayId = String(display.id);
+        const src =
+          sources.find((s) => s.display_id === displayId && !s.thumbnail.isEmpty()) ??
+          sources.find((s) => !s.thumbnail.isEmpty());
+        if (src) {
+          const size = src.thumbnail.getSize();
+          const jpeg = src.thumbnail.toJPEG(targetQuality);
+          const thumbW = Math.min(400, size.width);
+          const thumb = src.thumbnail.resize({ width: thumbW, quality: "good" }).toJPEG(48);
+          this.fallbackSeq += 2;
+          return {
+            seq: this.fallbackSeq,
+            width: size.width,
+            height: size.height,
+            jpegBase64: jpeg.toString("base64"),
+            thumbBase64: thumb.toString("base64"),
+            tsMs: Date.now(),
+          };
+        }
+        lastReason = `sources=${sources.length}, thumbnails empty`;
+      } catch (err) {
+        lastReason = err instanceof Error ? err.message : String(err);
+      }
+
+      if (attempt < retryDelaysMs.length) {
+        await sleep(retryDelaysMs[attempt]!);
+      }
     }
+
+    const msg = `desktopCapturer failed after ${retryDelaysMs.length + 1} attempts: ${lastReason}`;
+    console.error(`[frame-reader] ${msg}`);
+    this.options.onWarn?.(msg);
+    return null;
   }
 
   async latest(opts?: { maxEdge?: number; jpegQuality?: number }): Promise<EncodedFrame | null> {
